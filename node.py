@@ -21,6 +21,13 @@ for peer in PEERS:
 messages = []
 seen_messages = set()
 
+seen_messages_count = {NODE_ID: 0}
+pending_messages = []
+
+for peer in PEERS:
+    peer_id = peer.split(":")[0]
+    seen_messages_count[peer_id] = 0
+
 lock = threading.Lock()
 
 outgoing_queues = {
@@ -60,31 +67,67 @@ def delivery_worker(peer):
         finally:
             outgoing_queues[peer].task_done()
 
+def can_deliver(message):
+    for node, count in message["seen"].items():
+        if seen_messages_count.get(node, 0) < count:
+            return False
+
+    return True
 
 def receive_message(message):
-    """Receive a message and update Lamport and vector clocks."""
+    """Receive a message and update clocks when it can be delivered."""
     global lamport_clock
+
     message_id = message["id"]
 
     with lock:
         if message_id in seen_messages:
             return
-        
-        lamport_clock = max(
-            lamport_clock,
-            message["lamport"]
-        ) + 1
 
-        for node in vector_clock:
-            vector_clock[node] = max(
-                vector_clock[node],
-                message["vc"].get(node, 0)
-            )
+        if not can_deliver(message):
+            pending_messages.append(message)
+            return
 
-        vector_clock[NODE_ID] += 1
+        deliver_message(message)
+        check_pending_messages()
 
-        seen_messages.add(message_id)
-        messages.append(message)
+def deliver_message(message):
+    """Add a causally ready message to the log."""
+    global lamport_clock
+
+    message_id = message["id"]
+
+    lamport_clock = max(
+        lamport_clock,
+        message["lamport"]
+    ) + 1
+
+    for node in vector_clock:
+        vector_clock[node] = max(
+            vector_clock[node],
+            message["vc"].get(node, 0)
+        )
+
+    vector_clock[NODE_ID] += 1
+
+    seen_messages.add(message_id)
+    messages.append(message)
+
+    sender = message["from"]
+    seen_messages_count[sender] = seen_messages_count.get(sender, 0) + 1
+
+def check_pending_messages():
+    """Check whether pending messages can now be delivered."""
+    changed = True
+
+    while changed:
+        changed = False
+
+        for message in pending_messages[:]:
+            if can_deliver(message):
+                pending_messages.remove(message)
+                deliver_message(message)
+                changed = True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -127,8 +170,9 @@ class Handler(BaseHTTPRequestHandler):
                     "text": text,
                     "from": NODE_ID,
                     "lamport": lamport_clock,
-                    "vc": vector_clock.copy()
-                }
+                    "vc": vector_clock.copy(),
+                    "seen": seen_messages_count.copy()
+                    }
                 seen_messages.add(message["id"])
                 messages.append(message)
 
