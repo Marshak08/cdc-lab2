@@ -83,6 +83,8 @@ def receive_message(message):
     with lock:
         if message_id in seen_messages:
             return
+        if any(item["id"] == message_id for item in pending_messages):
+            return
 
         if not can_deliver(message):
             pending_messages.append(message)
@@ -175,6 +177,7 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 seen_messages.add(message["id"])
                 messages.append(message)
+                seen_messages_count[NODE_ID] += 1
 
             for peer in PEERS:
                 outgoing_queues[peer].put(message)
