@@ -12,6 +12,12 @@ NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
 lamport_clock = 0
 
+vector_clock = {NODE_ID: 0}
+
+for peer in PEERS:
+    peer_id = peer.split(":")[0]
+    vector_clock[peer_id] = 0
+
 messages = []
 seen_messages = set()
 
@@ -56,19 +62,26 @@ def delivery_worker(peer):
 
 
 def receive_message(message):
-    """Receive a message and update the Lamport clock."""
+    """Receive a message and update Lamport and vector clocks."""
     global lamport_clock
-
     message_id = message["id"]
 
     with lock:
         if message_id in seen_messages:
             return
-
+        
         lamport_clock = max(
             lamport_clock,
             message["lamport"]
         ) + 1
+
+        for node in vector_clock:
+            vector_clock[node] = max(
+                vector_clock[node],
+                message["vc"].get(node, 0)
+            )
+
+        vector_clock[NODE_ID] += 1
 
         seen_messages.add(message_id)
         messages.append(message)
@@ -107,14 +120,15 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 lamport_clock += 1
+                vector_clock[NODE_ID] += 1
 
                 message = {
                     "id": f"{NODE_ID}:{lamport_clock}",
                     "text": text,
                     "from": NODE_ID,
-                    "lamport": lamport_clock
+                    "lamport": lamport_clock,
+                    "vc": vector_clock.copy()
                 }
-
                 seen_messages.add(message["id"])
                 messages.append(message)
 
