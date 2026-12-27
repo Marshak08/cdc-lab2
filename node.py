@@ -21,6 +21,9 @@ for peer in PEERS:
 messages = []
 seen_messages = set()
 
+kv_store = {}
+kv_counters = {}
+
 seen_messages_count = {NODE_ID: 0}
 pending_messages = []
 
@@ -66,6 +69,49 @@ def delivery_worker(peer):
             send_to_peer(peer, message)
         finally:
             outgoing_queues[peer].task_done()
+
+def compare_clocks(vc1, vc2):
+    nodes = vc1.keys() | vc2.keys()
+    vc1_before = all(
+        vc1.get(node, 0) <= vc2.get(node, 0)
+        for node in nodes
+    )
+
+    vc2_before = all(
+        vc2.get(node, 0) <= vc1.get(node, 0)
+        for node in nodes
+    )
+
+    if vc1_before and vc2_before:
+        return "equal"
+    if vc1_before:
+        return "before"
+    if vc2_before:
+        return "after"
+
+    return "concurrent"
+
+def add_version(key, version):
+    versions = kv_store.get(key, [])
+    for old_version in versions:
+        if old_version == version:
+            return
+
+    new_versions = []
+
+    for old_version in versions:
+        relation = compare_clocks(
+            old_version["vc"],
+            version["vc"]
+        )
+
+        if relation == "after":
+            return
+        if relation == "concurrent":
+            new_versions.append(old_version)
+
+    new_versions.append(version)
+    kv_store[key] = new_versions
 
 def can_deliver(message):
     for node, count in message["seen"].items():
@@ -154,6 +200,12 @@ class Handler(BaseHTTPRequestHandler):
                 result = list(messages)
             return self.reply(200, {"messages": result})
 
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            with lock:
+                versions = list(kv_store.get(key, []))
+            return self.reply(200, {"versions": versions})
+        
         return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -183,17 +235,64 @@ class Handler(BaseHTTPRequestHandler):
                 outgoing_queues[peer].put(message)
 
             return self.reply(200, {"ok": True})
-
+        
         if self.path == "/_message":
             message = self.body()
-            receive_message(message)
 
+            if message.get("type") == "kv":
+                with lock:
+                    key = message["key"]
+                    version = message["version"]
+
+                    add_version(key, version)
+
+                    kv_counters[key] = max(
+                        kv_counters.get(key, 0),
+                        version["vc"].get(NODE_ID, 0)
+                    )
+
+                return self.reply(200, {"ok": True})
+
+            receive_message(message)
             return self.reply(200, {"ok": True})
         return self.reply(404, {"error": "not found"})
 
-
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if not self.path.startswith("/kv/"):
+            return self.reply(404, {"error": "not found"})
+
+        key = self.path[4:]
+        data = self.body()
+        value = data["value"]
+        context = data.get("context", {})
+
+        with lock:
+            counter = max(
+                context.get(NODE_ID, 0),
+                kv_counters.get(key, 0)
+            ) + 1
+
+            kv_counters[key] = counter
+
+            new_clock = context.copy()
+            new_clock[NODE_ID] = counter
+
+            version = {
+                "value": value,
+                "vc": new_clock
+            }
+            add_version(key, version)
+
+        message = {
+            "type": "kv",
+            "key": key,
+            "version": version
+        }
+
+        for peer in PEERS:
+            outgoing_queues[peer].put(message)
+
+        return self.reply(200, {"ok": True})
 
     def log_message(self, *args):
         pass
