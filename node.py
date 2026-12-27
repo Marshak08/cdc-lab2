@@ -24,6 +24,11 @@ seen_messages = set()
 kv_store = {}
 kv_counters = {}
 
+balance = 1000
+
+snapshots = {}
+active_snapshots = {}
+
 seen_messages_count = {NODE_ID: 0}
 pending_messages = []
 
@@ -177,6 +182,84 @@ def check_pending_messages():
                 deliver_message(message)
                 changed = True
 
+def start_snapshot(snapshot_id):
+    with lock:
+        if snapshot_id in snapshots:
+            return
+        peer_ids = [peer.split(":")[0] for peer in PEERS]
+
+        snapshots[snapshot_id] = {
+            "done": False,
+            "balance": balance,
+            "in_flight": {peer_id: [] for peer_id in peer_ids}
+        }
+
+        active_snapshots[snapshot_id] = {
+            "recording": set(peer_ids)
+        }
+
+    for peer in PEERS:
+        outgoing_queues[peer].put({
+            "type": "marker",
+            "from": NODE_ID,
+            "snapshot_id": snapshot_id
+        })
+
+
+def receive_marker(message):
+    snapshot_id = message["snapshot_id"]
+    sender = message["from"]
+
+    with lock:
+        if snapshot_id not in snapshots:
+            peer_ids = [peer.split(":")[0] for peer in PEERS]
+
+            snapshots[snapshot_id] = {
+                "done": False,
+                "balance": balance,
+                "in_flight": {peer_id: [] for peer_id in peer_ids}
+            }
+
+            active_snapshots[snapshot_id] = {
+                "recording": set(peer_ids) - {sender}
+            }
+
+            first_marker = True
+
+            if not active_snapshots[snapshot_id]["recording"]:
+                snapshots[snapshot_id]["done"] = True
+                del active_snapshots[snapshot_id]
+
+        else:
+            first_marker = False
+            if snapshot_id in active_snapshots:
+                active_snapshots[snapshot_id]["recording"].discard(sender)
+
+        if snapshot_id in active_snapshots:
+            if not active_snapshots[snapshot_id]["recording"]:
+                snapshots[snapshot_id]["done"] = True
+                del active_snapshots[snapshot_id]
+
+    if first_marker:
+        for peer in PEERS:
+            outgoing_queues[peer].put({
+                "type": "marker",
+                "from": NODE_ID,
+                "snapshot_id": snapshot_id
+            })
+
+def receive_transfer(message):
+    global balance
+
+    sender = message["from"]
+    amount = message["amount"]
+
+    with lock:
+        for snapshot_id, state in active_snapshots.items():
+            if sender in state["recording"]:
+                snapshots[snapshot_id]["in_flight"][sender].append(amount)
+
+        balance += amount
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -205,11 +288,59 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = list(kv_store.get(key, []))
             return self.reply(200, {"versions": versions})
+
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path.split("/snapshot/", 1)[1]
+
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+
+                if snapshot is None:
+                    return self.reply(404, {"error": "Snapshot not found"})
+                return self.reply(200, dict(snapshot))
         
         return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         global lamport_clock
+
+        if self.path == "/snapshot":
+            snapshot_id = f"{NODE_ID}:{time.time_ns()}"
+            start_snapshot(snapshot_id)
+            return self.reply(200, {"id": snapshot_id})
+
+        if self.path == "/transfer":
+            global balance
+
+            data = self.body()
+            target = data["to"]
+            amount = data["amount"]
+
+            peer = next(
+                (p for p in PEERS if p.split(":")[0] == target),
+                None
+            )
+
+            if peer is None or amount <= 0:
+                return self.reply(400, {"error": "Invalid transfer"})
+
+            with lock:
+                if amount > balance:
+                    return self.reply(400, {"error": "Insufficient balance"})
+
+                balance -= amount
+
+            outgoing_queues[peer].put({
+                "type": "transfer",
+                "from": NODE_ID,
+                "amount": amount
+            })
+
+            return self.reply(200, {"ok": True})
 
         if self.path == "/say":
             data = self.body()
@@ -238,7 +369,15 @@ class Handler(BaseHTTPRequestHandler):
         
         if self.path == "/_message":
             message = self.body()
+            
+            if message.get("type") == "marker":
+                receive_marker(message)
+                return self.reply(200, {"ok": True})
 
+            if message.get("type") == "transfer":
+                receive_transfer(message)
+                return self.reply(200, {"ok": True})
+            
             if message.get("type") == "kv":
                 with lock:
                     key = message["key"]
